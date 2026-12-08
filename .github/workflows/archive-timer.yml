@@ -1,0 +1,114 @@
+name: Archive timer
+
+# Runs the archive every two hours without relying on GitHub's schedule.
+# Between 10 November and 7 December 2026 GitHub delivered 81 of the archive's
+# 672 hourly scheduled runs, about three a day at irregular times, once 26 hours
+# apart. A day's snapshot is lost for good if no archive run falls between that
+# day's refresh and the next one. GitHub reliably starts a run that a workflow
+# requests, so this workflow is a chain: each run waits two hours, requests an
+# archive run (archive.yml) and requests the chain's next run.
+#
+# The two hours are a wait timer on the "archive-timer" environment (Settings >
+# Environments > archive-timer > Wait timer: 120 minutes). While a run waits on
+# it, no machine is in use and no Actions minutes are counted. A run that has
+# not waited at least 30 minutes, because the timer is missing, stops the chain
+# with an error instead of requesting the next run at once.
+#
+# The schedule below starts the chain again if it has stopped; a scheduled run
+# that arrives while the chain is running becomes the chain's next run. Archive
+# runs this chain requests are attributed to github-actions[bot], which gets no
+# failure email; the staleness alarm still reaches the maintainer through its
+# issue, which @-mentions them, and through the archive's own scheduled runs.
+
+on:
+  schedule:
+    - cron: "11 * * * *"
+  workflow_dispatch:
+    inputs:
+      requested_at:
+        description: "Leave empty. Set by the previous run of the chain: when it requested this run (UTC)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-timer
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    name: Start an archive run, then the next run
+    runs-on: ubuntu-latest
+    environment: archive-timer
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Start an archive run, then the chain's next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          REQUESTED_AT: ${{ github.event_name == 'workflow_dispatch' && inputs.requested_at || '' }}
+          MIN_WAIT: 30
+        run: |
+          set -euo pipefail
+          api() { for i in 1 2 3; do gh api "$@" && return 0; sleep $((15 * i)); done; return 1; }
+          # Requests a run of a workflow on main: five tries over about three minutes.
+          request() {
+            local wf=$1 i; shift
+            for i in 1 2 3 4 5; do
+              gh workflow run "$wf" --repo "$REPO" --ref main "$@" && return 0
+              if [ "$i" -lt 5 ]; then sleep $((20 * i)); fi
+            done
+            return 1
+          }
+
+          # A run that has not waited means the environment has no wait timer: stop
+          # rather than request the next run at once.
+          NOW=$(date -u +%s)
+          SINCE=$REQUESTED_AT
+          if [ -z "$SINCE" ]; then SINCE=$(api "repos/$REPO/actions/runs/$RUN_ID" --jq .created_at) || SINCE=""; fi
+          if [ -z "$SINCE" ] || ! T=$(date -u -d "$SINCE" +%s 2>/dev/null); then
+            echo "::error::Could not tell when this run was requested (\"$SINCE\"), so it cannot tell whether it waited. The chain stops here; its schedule or a manual run starts it again."
+            exit 1
+          fi
+          WAITED=$(( (NOW - T) / 60 ))
+          if [ "$WAITED" -lt "$MIN_WAIT" ]; then
+            echo "::error::This run began $WAITED minutes after it was requested, so the archive-timer environment has no wait timer and the chain would run without a pause. It stops here. To fix it: Settings > Environments > archive-timer > tick Wait timer, enter 120 minutes, Save protection rules; then run this workflow once by hand."
+            exit 1
+          fi
+          echo "This run began $WAITED minutes after it was requested ($SINCE)."
+
+          # archive.py archives the live snapshot only the first time it sees it, so
+          # an archive run when nothing is new changes nothing.
+          STATUS=0
+          if request archive.yml; then
+            echo "Started an archive run."
+          else
+            echo "::error::Could not start an archive run. The chain's next run tries again."
+            STATUS=1
+          fi
+
+          # Two chains become one: a run leaves the chain to a newer run that is
+          # already queued or waiting.
+          CREATED=$(api "repos/$REPO/actions/runs/$RUN_ID" --jq .created_at) || CREATED=""
+          NEWER=0
+          if [ -n "$CREATED" ]; then
+            NEWER=$(api "repos/$REPO/actions/workflows/archive-timer.yml/runs?per_page=30" \
+              --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status != \"completed\" and .created_at > \"$CREATED\")] | length") || NEWER=0
+          fi
+          if [ "$NEWER" -gt 0 ]; then
+            echo "A newer run of this workflow is queued or waiting; it continues the chain."
+            exit "$STATUS"
+          fi
+          if request archive-timer.yml -f requested_at="$(date -u +%FT%TZ)"; then
+            echo "Requested the chain's next run, which waits two hours on the archive-timer environment."
+          else
+            echo "::error::Could not request the chain's next run. The chain stops here; its schedule or a manual run starts it again."
+            exit 1
+          fi
+          exit "$STATUS"
